@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Convert upstream xingjiu29/Taobao Surge module to Anywhere Taobao.amod.
+
+Standalone version for the oraclor/anywhere repo (run by GitHub Actions):
+downloads Taobao.sgmodule + Taobao.js + the module icon from upstream,
+converts, and writes Taobao.amod at the repo root. Deterministic output:
+same upstream input produces a byte-identical file, so the workflow only
+commits when something actually changed.
+
+Conversion notes (verified against NodePassProject/Anywhere
+Documentations/Module.md, Routing.md, MITM.md):
+- Routing types: 0=IPv4 CIDR, 1=IPv6 CIDR, 2=Domain Suffix, 3=Domain Keyword.
+  No exact-domain / AND / DEST-PORT / PROTOCOL / NOT types exist.
+- Scripts cannot touch headers (only ctx.body is read back), so the
+  [Header Rewrite] rules become native header-replace/delete ops.
+- Map Local / URL-Rewrite reject become phase-0 scripts using
+  Anywhere.respond.
+- The 17 toggle arguments become [Parameter] pickers "[true, false]"
+  (default true) read via Anywhere.params.get(); the shim rebuilds the
+  original `k=v&k=v` $argument string from them.
+- Script bodies are decompressed by the engine before process() runs and
+  re-emitted as identity, so the shim does plain utf8 decode/encode only
+  (per the official MITM worked example), no manual gzip handling.
+- Module icon: upstream #!icon= is a 1024px PNG (~165KB); the .amod icon
+  cap is 64KB decoded, so it is resized (512px, ~63KB) and embedded as
+  both icon-light and icon-dark.
+"""
+import base64
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+SG_URL = "https://raw.githubusercontent.com/xingjiu29/Taobao/main/Taobao.sgmodule"
+JS_URL = "https://raw.githubusercontent.com/xingjiu29/Taobao/refs/heads/main/Taobao.js"
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(REPO_ROOT, "Taobao.amod")
+TMP = tempfile.gettempdir()
+WRAPPED = os.path.join(TMP, "taobao.anywhere.js")
+RESPOND_JS = os.path.join(TMP, "taobao-respond.anywhere.js")
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "oraclor-anywhere-sync/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def b64(text):
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def node_check(path):
+    r = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        print("SYNTAX FAIL:", path)
+        print(r.stderr[:2000])
+        sys.exit(1)
+    print("syntax ok:", os.path.basename(path))
+
+
+def fit_icon(raw_png):
+    """Resize a PNG to fit the 64KB .amod icon cap. Returns PNG bytes."""
+    if len(raw_png) <= 65536:
+        return raw_png
+    try:
+        from PIL import Image
+    except ImportError:
+        sys.exit("icon too big (%d bytes) and Pillow is not installed" % len(raw_png))
+    im = Image.open(io.BytesIO(raw_png)).convert("RGBA")
+    for size in (512, 256, 192, 128):
+        out = im.resize((size, size), Image.LANCZOS)
+        buf = io.BytesIO()
+        out.save(buf, format="PNG", optimize=True)
+        if len(buf.getvalue()) <= 65536:
+            print(f"icon resized to {size}px: {len(buf.getvalue())} bytes")
+            return buf.getvalue()
+    sys.exit("icon still too big after resizing")
+
+
+def main():
+    sg = fetch(SG_URL).decode("utf-8")
+    js_raw = fetch(JS_URL).decode("utf-8")
+    lines = sg.splitlines()
+
+    # ---- module header ----
+    desc = ""
+    arg_names = []
+    icon_url = ""
+    for ln in lines:
+        if ln.startswith("#!desc="):
+            desc = ln[len("#!desc="):]
+        if ln.startswith("#!arguments="):
+            arg_names = [p.split(":")[0] for p in ln[len("#!arguments="):].split(",")]
+        if ln.startswith("#!icon="):
+            icon_url = ln[len("#!icon="):].strip()
+    assert len(arg_names) == 17, f"expected 17 args, got {len(arg_names)}: {arg_names}"
+    assert all(v == "true" for v in
+               [p.split(":")[1] for p in
+                [l for l in lines if l.startswith("#!arguments=")][0][len("#!arguments="):].split(",")])
+    assert icon_url.startswith("http"), f"no icon URL in sgmodule: {icon_url!r}"
+    icon_bytes = fit_icon(fetch(icon_url))
+    assert icon_bytes[:8] == b"\x89PNG\r\n\x1a\n", "icon is not PNG"
+    b64_icon = base64.b64encode(icon_bytes).decode("ascii")
+
+    # ---- sections ----
+    sections = {}
+    cur = None
+    for ln in lines:
+        m = re.match(r"^\[(.+)\]$", ln.strip())
+        if m:
+            cur = m.group(1)
+            sections[cur] = []
+        elif cur is not None:
+            sections[cur].append(ln)
+
+    # ---- [Rule] -> two routing sets ----
+    reject_rules, direct_rules, dropped = [], [], []
+    for ln in sections["Rule"]:
+        ln = ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("AND,"):
+            dropped.append(ln)
+            continue
+        parts = ln.split(",")
+        kind, val, action = parts[0], parts[1], parts[2]
+        if kind in ("DOMAIN", "DOMAIN-SUFFIX"):
+            rule = f"2, {val}"
+        elif kind == "IP-CIDR":
+            rule = f"0, {val}"
+        else:
+            dropped.append(ln)
+            continue
+        (reject_rules if action == "REJECT" else direct_rules).append(rule)
+    assert len(dropped) == 8, f"dropped {len(dropped)}"
+    assert len(reject_rules) == 6, reject_rules
+    assert len(direct_rules) == 18, direct_rules  # 5 DOMAIN + 9 IP-CIDR + 4 SUFFIX
+
+    # ---- [URL Rewrite] ----
+    rw_lines = [l.strip() for l in sections["URL Rewrite"] if l.strip()]
+    assert len(rw_lines) == 1 and rw_lines[0].endswith(" - reject")
+    reject_pattern = rw_lines[0].split()[0]  # first token is the URL regex
+
+    # ---- [Map Local] ----
+    ml_patterns = []
+    for ln in sections["Map Local"]:
+        ln = ln.strip()
+        if not ln:
+            continue
+        assert ' data="{}"' in ln and 'header="Content-Type: application/json"' in ln
+        # first token is the URL regex; later tokens (e.g. data-type=text) are Surge-only
+        ml_patterns.append(ln.split()[0])
+    assert len(ml_patterns) == 15, len(ml_patterns)
+
+    # ---- [Header Rewrite] ----
+    hr_lines = [l.strip() for l in sections["Header Rewrite"] if l.strip()]
+    assert len(hr_lines) == 5
+    hr_pattern = None
+    for ln in hr_lines:
+        m = re.match(r"^http-request (\S+) header-(replace|del) (\S+)(?: (\S+))?$", ln)
+        assert m, ln
+        if hr_pattern is None:
+            hr_pattern = m.group(1)
+        assert m.group(1) == hr_pattern, ln
+    assert hr_pattern is not None
+
+    # ---- [Script] ----
+    scripts = []  # (name, phase, pattern)
+    for ln in sections["Script"]:
+        ln = ln.strip()
+        if not ln:
+            continue
+        m = re.match(r"^(\S+) = type=(http-request|http-response),pattern=(.+),script-path=", ln)
+        assert m, ln
+        scripts.append((m.group(1), "0" if m.group(2) == "http-request" else "1", m.group(3)))
+    assert len(scripts) == 5, scripts
+    assert scripts[0][0] == "Taobao_NonHome_Recommend" and scripts[0][1] == "0"
+    assert all(s[1] == "1" for s in scripts[1:])
+
+    # ---- [MITM] hostnames ----
+    mitm_lines = [l.strip() for l in sections["MITM"] if l.strip()]
+    assert len(mitm_lines) == 1 and mitm_lines[0].startswith("hostname = ")
+    hostnames = mitm_lines[0][len("hostname = "):].replace("%APPEND% ", "").split(", ")
+    assert len(hostnames) == 7, hostnames
+
+    # ---- unwrap Taobao.js IIFE (byte-exact, logic untouched) ----
+    raw_js = js_raw
+    assert raw_js.startswith("(function () {\n"), raw_js[:50]
+    stripped = raw_js.rstrip("\n")
+    assert stripped.endswith("})();"), stripped[-20:]
+    js_lines = raw_js.splitlines()
+    assert js_lines[0] == "(function () {" and js_lines[-1] == "})();"
+    body = "\n".join(js_lines[1:-1])
+    assert "$done({});" in body.splitlines()[-1]
+    assert "purifyHomeJson" in body or "purifyMineJson" in body or "parseArgs" in body
+    assert "(function () {" not in body
+
+    # ---- shim: QX globals over ctx + Anywhere API (official MITM doc) ----
+    arg_json = json.dumps(arg_names)
+    shim_header = """function process(ctx) {
+  var __isResp = ctx.phase === "response";
+  function __pairsToObj(pairs) {
+    var o = {};
+    for (var i = 0; i < pairs.length; i++) { o[pairs[i][0]] = pairs[i][1]; }
+    return o;
+  }
+  var __bodyStr = Anywhere.codec.utf8.decode(ctx.body);
+  var $request = {
+    method: ctx.method,
+    url: ctx.url,
+    headers: __pairsToObj(ctx.headers),
+    body: __bodyStr,
+    bodyBytes: ctx.body
+  };
+  var $response = __isResp ? {
+    status: ctx.status,
+    headers: __pairsToObj(ctx.headers),
+    body: __bodyStr,
+    bodyBytes: ctx.body
+  } : undefined;
+  var console = {
+    log: function (m) { try { Anywhere.log.info(String(m)); } catch (e) {} },
+    info: function (m) { try { Anywhere.log.info(String(m)); } catch (e) {} },
+    warn: function (m) { try { Anywhere.log.info(String(m)); } catch (e) {} },
+    error: function (m) { try { Anywhere.log.info(String(m)); } catch (e) {} },
+    debug: function (m) { try { Anywhere.log.info(String(m)); } catch (e) {} }
+  };
+  globalThis.$environment = { "surge-version": "6.0" };
+  globalThis.$script = { startTime: Date.now() / 1000 };
+  var $argument = (function () {
+    var __names = """ + arg_json + """;
+    var __parts = [];
+    for (var i = 0; i < __names.length; i++) {
+      var __v = "true";
+      try {
+        var __p = Anywhere.params.get(__names[i]);
+        if (__p !== undefined && __p !== null && __p !== "") __v = String(__p);
+      } catch (e) {}
+      __parts.push(__names[i] + "=" + __v);
+    }
+    return __parts.join("&");
+  })();
+  function $done(result) {
+    result = result || {};
+    try {
+      if (result.response) {
+        var __rh = [];
+        var __rhObj = result.response.headers || {};
+        for (var __k in __rhObj) {
+          if (Object.prototype.hasOwnProperty.call(__rhObj, __k)) __rh.push([__k, String(__rhObj[__k])]);
+        }
+        Anywhere.respond({
+          status: (typeof result.response.status === "number" ? result.response.status : 200),
+          headers: __rh,
+          body: (typeof result.response.body === "string" ? result.response.body : "")
+        });
+      } else if (result.bodyBytes !== undefined && result.bodyBytes !== null) {
+        var __tag = Object.prototype.toString.call(result.bodyBytes);
+        if (__tag === "[object Uint8Array]") { ctx.body = result.bodyBytes; }
+        else if (__tag === "[object ArrayBuffer]") { ctx.body = new Uint8Array(result.bodyBytes); }
+        else if (typeof result.bodyBytes === "string") { ctx.body = result.bodyBytes; }
+      } else if (typeof result.body === "string") {
+        ctx.body = result.body;
+      }
+    } catch (e) {}
+  }
+"""
+    wrapped = shim_header + body + "\n}\n"
+    with open(WRAPPED, "w", encoding="utf-8") as f:
+        f.write(wrapped)
+    node_check(WRAPPED)
+
+    respond_js = """function process(ctx) {
+  Anywhere.respond({ status: 200, headers: [["Content-Type", "application/json"]], body: "{}" });
+}
+"""
+    with open(RESPOND_JS, "w", encoding="utf-8") as f:
+        f.write(respond_js)
+    node_check(RESPOND_JS)
+
+    b64_taobao = b64(wrapped)
+    b64_respond = b64(respond_js)
+
+    # ---- assemble .amod ----
+    short_desc = "移除开屏广告与弹窗广告，精简首页/我的/搜索/商详/下单/闪购页（移植自杏九 Taobao Surge 模块）"
+    out_lines = []
+    out_lines.append("name = 淘宝去广告")
+    out_lines.append(f"description = {short_desc}")
+    out_lines.append(f"icon-light = {b64_icon}")
+    out_lines.append(f"icon-dark = {b64_icon}")
+    out_lines.append("")
+    out_lines.append("[Routing]")
+    out_lines.append("name = 淘宝广告拦截")
+    out_lines.append("routing = 2")
+    out_lines.extend(reject_rules)
+    out_lines.append("")
+    out_lines.append("[Routing]")
+    out_lines.append("name = 淘宝直连")
+    out_lines.append("routing = 1")
+    out_lines.extend(direct_rules)
+    out_lines.append("")
+    out_lines.append("[MITM]")
+    out_lines.append("name = 淘宝去广告")
+    out_lines.append("hostname = " + ", ".join(hostnames))
+    out_lines.append(f"0, 100, {reject_pattern}, {b64_respond}")
+    for pat in ml_patterns:
+        out_lines.append(f"0, 100, {pat}, {b64_respond}")
+    out_lines.append(f"0, 3, {hr_pattern}, Accept-Encoding, gzip")
+    out_lines.append(f"0, 2, {hr_pattern}, available-dictionary")
+    out_lines.append(f"0, 2, {hr_pattern}, x-zstd")
+    for _name, phase, pat in scripts:
+        out_lines.append(f"{phase}, 100, {pat}, {b64_taobao}")
+    out_lines.append("")
+    out_lines.append("[Parameter]")
+    for n in arg_names:
+        out_lines.append(f'1, 0, {n}, {n}, , true, "[true, false]"')
+
+    amod = "\n".join(out_lines) + "\n"
+    with open(OUT, "w", encoding="utf-8") as f:
+        f.write(amod)
+
+    # ---- validation ----
+    size = len(amod.encode("utf-8"))
+    print("amod size:", size, "bytes (limit 921600)")
+    assert size < 900 * 1024, "too big"
+    assert "[Routing]" in amod and "[MITM]" in amod and "[Parameter]" in amod
+    assert "icon-light = " in amod and "icon-dark = " in amod
+    assert amod.count("icon-light = ") == 1 and amod.count("icon-dark = ") == 1
+    n_rules = 0
+    n_script_rules = 0
+    for ln in amod.splitlines():
+        if ln[:2] in ("0,", "1,") and ", 100, " in ln:
+            parts = ln.split(", ", 3)
+            assert len(parts) == 4, "bad rule line: " + ln[:80]
+            assert ", " not in parts[2], "pattern contains ', ': " + parts[2][:60]
+            raw = base64.b64decode(parts[3]).decode("utf-8")
+            assert raw.startswith("function process(ctx)"), "bad script head"
+            n_script_rules += 1
+        elif re.match(r"^[01], [123], ", ln):
+            n_rules += 1  # native header ops only (routing IP + params excluded)
+    print("native MITM rules:", n_rules, "| script MITM rules:", n_script_rules)
+    assert n_script_rules == 21, n_script_rules  # 1 reject + 15 maplocal + 5 taobao
+    assert n_rules == 3, n_rules  # 1 header-replace + 2 header-delete
+    for h in hostnames:
+        assert h in amod, h
+    for _n, _p, pat in scripts:
+        assert pat in amod, pat
+    for pat in ml_patterns:
+        assert pat in amod, pat
+    assert reject_pattern in amod
+    for n in arg_names:
+        assert f"1, 0, {n}, {n}, , true, \"[true, false]\"" in amod, n
+    for marker in ("parseArgs", "ARG_KEYS", "newfacerecommend", "$done({});"):
+        assert marker in wrapped, marker
+    print("routing reject rules:", len(reject_rules), "| direct rules:", len(direct_rules))
+    print("dropped AND rules:", len(dropped))
+    print("parameters:", len(arg_names))
+    print("OK:", OUT)
+
+
+if __name__ == "__main__":
+    main()
