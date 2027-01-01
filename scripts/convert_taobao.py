@@ -15,9 +15,10 @@ Documentations/Module.md, Routing.md, MITM.md):
   [Header Rewrite] rules become native header-replace/delete ops.
 - Map Local / URL-Rewrite reject become phase-0 scripts using
   Anywhere.respond.
-- The 17 toggle arguments become [Parameter] pickers "[true, false]"
-  (default true) read via Anywhere.params.get(); the shim rebuilds the
-  original `k=v&k=v` $argument string from them.
+- The 24 toggle arguments become [Parameter] pickers "[true, false]"
+  (upstream defaults kept: tab_hide_shangou=false, rest true) read via
+  Anywhere.params.get(); the shim rebuilds the original `k=v&k=v`
+  $argument string from them.
 - Script bodies are decompressed by the engine before process() runs and
   re-emitted as identity, so the shim does plain utf8 decode/encode only
   (per the official MITM worked example), no manual gzip handling.
@@ -25,10 +26,13 @@ Documentations/Module.md, Routing.md, MITM.md):
   cap is 64KB decoded, so it is resized (512px, ~63KB) and embedded as
   both icon-light and icon-dark.
 
-Upstream restructured 2026-12-11: direct rules 18->3, AND rules 8->6,
-header-rewrite 5->10 (two patterns), scripts 5->8 across three JS files
-(Taobao.js IIFE; TaobaoBadge.js / TaobaoGlobal.js top-level), MITM
-hostnames 7->5. Counts below assert the new structure so the next
+Upstream restructured 2026-12-11, then again by 2026-12-24 (sync broke
+2026-12-24, fixed 2027-01-01): arguments 17->24 (hide_home_icon_bar +
+21 tab_hide_* channel toggles + mine_hide_coupon_card; tab_hide_shangou
+defaults false, rest true), AND rules 6->11, scripts 8->5 in a single
+minified Taobao.js (TaobaoBadge.js / TaobaoGlobal.js gone), reject 6,
+direct 3, header-rewrite 10 (two patterns), map-local 15, MITM
+hostnames 5. Counts below assert the new structure so the next
 upstream restructure fails loudly instead of silently shipping a
 half-converted module.
 """
@@ -88,8 +92,8 @@ def fit_icon(raw_png):
     sys.exit("icon still too big after resizing")
 
 
-def shim_header(arg_names):
-    arg_json = json.dumps(arg_names)
+def shim_header(arg_defaults):
+    arg_json = json.dumps(arg_defaults)
     return """function process(ctx) {
   var __isResp = ctx.phase === "response";
   function __pairsToObj(pairs) {
@@ -121,15 +125,15 @@ def shim_header(arg_names):
   globalThis.$environment = { "surge-version": "6.0" };
   globalThis.$script = { startTime: Date.now() / 1000 };
   var $argument = (function () {
-    var __names = """ + arg_json + """;
+    var __defaults = """ + arg_json + """;
     var __parts = [];
-    for (var i = 0; i < __names.length; i++) {
-      var __v = "true";
+    for (var __name in __defaults) {
+      var __v = __defaults[__name];
       try {
-        var __p = Anywhere.params.get(__names[i]);
+        var __p = Anywhere.params.get(__name);
         if (__p !== undefined && __p !== null && __p !== "") __v = String(__p);
       } catch (e) {}
-      __parts.push(__names[i] + "=" + __v);
+      __parts.push(__name + "=" + __v);
     }
     return __parts.join("&");
   })();
@@ -160,12 +164,12 @@ def shim_header(arg_names):
 """
 
 
-def wrap_js(filename, raw_js, arg_names):
+def wrap_js(filename, raw_js, arg_defaults):
     """Wrap one upstream JS file in the Anywhere process() shim.
 
-    Taobao.js is an IIFE whose body is unwrapped byte-exact (logic
-    untouched). TaobaoBadge.js / TaobaoGlobal.js are top-level scripts;
-    the whole file becomes the process() body.
+    Old Taobao.js was a readable IIFE whose body is unwrapped byte-exact.
+    Current upstream Taobao.js is a minified arrow IIFE on one line; the
+    whole file becomes the process() body and runs as-is.
     """
     if raw_js.startswith("(function () {\n"):
         stripped = raw_js.rstrip("\n")
@@ -178,7 +182,7 @@ def wrap_js(filename, raw_js, arg_names):
     else:
         body = raw_js.rstrip("\n")
         assert "$done(" in body, filename
-    wrapped = shim_header(arg_names) + body + "\n}\n"
+    wrapped = shim_header(arg_defaults) + body + "\n}\n"
     path = os.path.join(TMP, "taobao-" + filename.replace(".js", "") + ".anywhere.js")
     with open(path, "w", encoding="utf-8") as f:
         f.write(wrapped)
@@ -192,19 +196,18 @@ def main():
 
     # ---- module header ----
     desc = ""
-    arg_names = []
+    arg_defaults = {}
     icon_url = ""
     for ln in lines:
         if ln.startswith("#!desc="):
             desc = ln[len("#!desc="):]
         if ln.startswith("#!arguments="):
-            arg_names = [p.split(":")[0] for p in ln[len("#!arguments="):].split(",")]
+            arg_defaults = dict(p.split(":", 1) for p in ln[len("#!arguments="):].split(","))
         if ln.startswith("#!icon="):
             icon_url = ln[len("#!icon="):].strip()
-    assert len(arg_names) == 17, f"expected 17 args, got {len(arg_names)}: {arg_names}"
-    assert all(v == "true" for v in
-               [p.split(":")[1] for p in
-                [l for l in lines if l.startswith("#!arguments=")][0][len("#!arguments="):].split(",")])
+    assert len(arg_defaults) == 24, f"expected 24 args, got {len(arg_defaults)}: {list(arg_defaults)}"
+    assert set(arg_defaults.values()) <= {"true", "false"}, arg_defaults
+    assert [k for k, v in arg_defaults.items() if v == "false"] == ["tab_hide_shangou"], arg_defaults
     assert icon_url.startswith("http"), f"no icon URL in sgmodule: {icon_url!r}"
     icon_bytes = fit_icon(fetch(icon_url))
     assert icon_bytes[:8] == b"\x89PNG\r\n\x1a\n", "icon is not PNG"
@@ -240,7 +243,7 @@ def main():
             dropped.append(ln)
             continue
         (reject_rules if action == "REJECT" else direct_rules).append(rule)
-    assert len(dropped) == 6, f"dropped {len(dropped)}"
+    assert len(dropped) == 11, f"dropped {len(dropped)}"
     assert len(reject_rules) == 6, reject_rules
     assert len(direct_rules) == 3, direct_rules
 
@@ -302,11 +305,11 @@ def main():
         assert sm, ln
         js_filename = sm.group(1).rsplit("/", 1)[-1]
         scripts.append((name, phase, pattern, js_filename))
-    assert len(scripts) == 8, scripts
+    assert len(scripts) == 5, scripts
     assert scripts[0][1] == "0", scripts[0]
     assert all(s[1] == "1" for s in scripts[1:])
     js_files = sorted({s[3] for s in scripts})
-    assert js_files == ["Taobao.js", "TaobaoBadge.js", "TaobaoGlobal.js"], js_files
+    assert js_files == ["Taobao.js"], js_files
 
     # ---- [MITM] hostnames ----
     mitm_lines = [l.strip() for l in sections["MITM"] if l.strip()]
@@ -318,8 +321,8 @@ def main():
     wrapped_by_file = {}
     for js_filename in js_files:
         raw_js = fetch(JS_BASE + js_filename).decode("utf-8")
-        wrapped_by_file[js_filename] = wrap_js(js_filename, raw_js, arg_names)
-    assert "parseArgs" in wrapped_by_file["Taobao.js"]
+        wrapped_by_file[js_filename] = wrap_js(js_filename, raw_js, arg_defaults)
+    assert "tab_hide_shangou" in wrapped_by_file["Taobao.js"]
     assert "newfacerecommend" in wrapped_by_file["Taobao.js"]
 
     respond_js = """function process(ctx) {
@@ -367,8 +370,8 @@ def main():
         out_lines.append(f"{phase}, 100, {pat}, {b64_by_file[js_filename]}")
     out_lines.append("")
     out_lines.append("[Parameter]")
-    for n in arg_names:
-        out_lines.append(f'1, 0, {n}, {n}, , true, "[true, false]"')
+    for n, default in arg_defaults.items():
+        out_lines.append(f'1, 0, {n}, {n}, , {default}, "[true, false]"')
 
     amod = "\n".join(out_lines) + "\n"
     with open(OUT, "w", encoding="utf-8") as f:
@@ -394,7 +397,7 @@ def main():
         elif re.match(r"^[01], [123], ", ln):
             n_rules += 1  # native header ops only (routing IP + params excluded)
     print("native MITM rules:", n_rules, "| script MITM rules:", n_script_rules)
-    assert n_script_rules == 24, n_script_rules  # 1 reject + 15 maplocal + 8 taobao
+    assert n_script_rules == 21, n_script_rules  # 1 reject + 15 maplocal + 5 taobao
     assert n_rules == 10, n_rules  # header ops: 2 patterns x (1 replace + 4 delete)
     for h in hostnames:
         assert h in amod, h
@@ -403,11 +406,11 @@ def main():
     for pat in ml_patterns:
         assert pat in amod, pat
     assert reject_pattern in amod
-    for n in arg_names:
-        assert f"1, 0, {n}, {n}, , true, \"[true, false]\"" in amod, n
+    for n, default in arg_defaults.items():
+        assert f'1, 0, {n}, {n}, , {default}, "[true, false]"' in amod, n
     print("routing reject rules:", len(reject_rules), "| direct rules:", len(direct_rules))
     print("dropped AND rules:", len(dropped))
-    print("parameters:", len(arg_names))
+    print("parameters:", len(arg_defaults))
     print("OK:", OUT)
 
 
